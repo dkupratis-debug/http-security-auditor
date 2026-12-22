@@ -104,6 +104,6 @@ The repository CI workflow runs `ruff check .` and `pytest -v` on Python 3.11 an
 
 ## Authorized use
 
-Only audit systems you own or have explicit permission to test. The live `audit` command performs network requests. By default it blocks loopback, private, link-local, and other non-public addresses, including on redirect hops. `--allow-private-ips` is reserved for authorized local testing.
+Only audit systems you own or have explicit permission to test. The live `audit` command performs network requests. By default it blocks loopback, private, link-local, shared/CGNAT, and other non-global addresses, including on redirect hops. `--allow-private-ips` is reserved for authorized local testing.
 
 This tool reports configuration posture. It is not an exploit framework and does not replace a full application security review.

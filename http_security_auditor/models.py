@@ -64,6 +64,17 @@ class CookieRecord:
 
 
 @dataclass(frozen=True)
+class IssuedCookie:
+    """A Set-Cookie value together with the URL/scheme that issued it."""
+
+    raw: str
+    url: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class TlsInfo:
     protocol: str | None
     cipher: str | None
@@ -93,6 +104,7 @@ class HttpSnapshot:
     status: int
     headers: dict[str, str]
     set_cookies: list[str] = field(default_factory=list)
+    issued_cookies: list[IssuedCookie] = field(default_factory=list)
     redirect_chain: list[RedirectHop] = field(default_factory=list)
     tls: TlsInfo | None = None
     profile: str | None = None
@@ -107,6 +119,7 @@ class HttpSnapshot:
             "status": self.status,
             "headers": dict(self.headers),
             "set_cookies": list(self.set_cookies),
+            "issued_cookies": [cookie.to_dict() for cookie in self.issued_cookies],
             "redirect_chain": [hop.to_dict() for hop in self.redirect_chain],
             "tls": None if self.tls is None else self.tls.to_dict(),
             "profile": self.profile,

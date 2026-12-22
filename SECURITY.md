@@ -15,7 +15,7 @@ The auditor:
 
 ## SSRF protection
 
-By default the fetcher resolves each hostname and refuses to connect when any resolved address is loopback, private, link-local, multicast, reserved, unspecified, or otherwise non-public. The same check runs again on every redirect hop.
+By default the fetcher resolves each hostname and refuses to connect when any resolved address is loopback, private, link-local, multicast, reserved, unspecified, shared/CGNAT (`100.64.0.0/10`), or otherwise non-global. The same check runs again on every redirect hop.
 
 `--allow-private-ips` disables that guard and exists only for authorized local testing, such as the project's loopback end-to-end tests. Do not enable it against untrusted input.
 

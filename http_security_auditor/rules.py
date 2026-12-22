@@ -13,6 +13,7 @@ from http_security_auditor.models import (
     Finding,
     Grade,
     HttpSnapshot,
+    IssuedCookie,
 )
 
 HSTS_MIN_MAX_AGE = 31_536_000
@@ -120,6 +121,27 @@ def _has_csp_token(sources: list[str] | None, token: str) -> bool:
     needle = token.lower().strip("'")
     quoted = "'" + needle + "'"
     return any(source in (needle, quoted) for source in sources)
+
+
+def _is_unrestricted_frame_source(source: str) -> bool:
+    """Return True when a frame-ancestors source allows arbitrary framing."""
+    token = source.strip().lower()
+    if token in {"*", "http:", "https:", "http://*", "https://*", "*:*"}:
+        return True
+    # Scheme-only sources such as "http:" / "https:" / "ws:" allow every host.
+    if token.endswith(":") and "://" not in token:
+        scheme = token[:-1]
+        if scheme and scheme.replace("+", "").replace("-", "").replace(".", "").isalnum():
+            return True
+    return False
+
+
+def csp_frame_ancestors_protect(frame_ancestors: list[str] | None) -> bool:
+    """Return True when CSP frame-ancestors actually restricts who may frame the page."""
+    if not frame_ancestors:
+        return False
+    sources = [source.lower() for source in frame_ancestors]
+    return not any(_is_unrestricted_frame_source(source) for source in sources)
 
 
 def _finding(
@@ -341,17 +363,28 @@ def evaluate_headers(snapshot: HttpSnapshot) -> list[Finding]:
     xfo = snapshot.header("x-frame-options")
     frame_ancestors = directives.get("frame-ancestors")
     xfo_ok = xfo is not None and xfo.strip().upper() in {"DENY", "SAMEORIGIN"}
-    csp_frame_ok = bool(frame_ancestors)
+    csp_frame_ok = csp_frame_ancestors_protect(frame_ancestors)
     if not xfo_ok and not csp_frame_ok:
+        evidence = xfo or ""
+        description = "Neither X-Frame-Options DENY/SAMEORIGIN nor CSP frame-ancestors is present."
+        if frame_ancestors:
+            evidence = "frame-ancestors " + " ".join(frame_ancestors)
+            description = (
+                "CSP frame-ancestors is present but does not restrict framing "
+                "(wildcard * or scheme-only sources such as http:/https: allow any origin)."
+            )
         findings.append(
             _finding(
                 "xfo.missing",
                 "Clickjacking protection is missing",
                 "medium",
                 "headers",
-                "Neither X-Frame-Options DENY/SAMEORIGIN nor CSP frame-ancestors is present.",
-                "Send X-Frame-Options: DENY or SAMEORIGIN, or set CSP frame-ancestors to a trusted list.",
-                evidence=xfo or "",
+                description,
+                (
+                    "Send X-Frame-Options: DENY or SAMEORIGIN, or set CSP frame-ancestors "
+                    "to 'none', 'self', or an explicit origin allowlist."
+                ),
+                evidence=evidence,
             )
         )
 
@@ -412,13 +445,20 @@ def evaluate_headers(snapshot: HttpSnapshot) -> list[Finding]:
     return findings
 
 
+def _issued_cookies(snapshot: HttpSnapshot) -> list[IssuedCookie]:
+    if snapshot.issued_cookies:
+        return list(snapshot.issued_cookies)
+    return [IssuedCookie(raw=raw, url=snapshot.final_url) for raw in snapshot.set_cookies]
+
+
 def evaluate_cookies(snapshot: HttpSnapshot) -> tuple[list[CookieRecord], list[Finding]]:
-    cookies = [parse_set_cookie(raw) for raw in snapshot.set_cookies]
+    issued = _issued_cookies(snapshot)
+    cookies = [parse_set_cookie(item.raw) for item in issued]
     findings: list[Finding] = []
-    final_https = urlparse(snapshot.final_url).scheme == "https"
-    for cookie in cookies:
+    for cookie, origin in zip(cookies, issued, strict=True):
         prefix = f"cookie.{cookie.name}"
-        if final_https and not cookie.secure:
+        issued_https = urlparse(origin.url).scheme == "https"
+        if issued_https and not cookie.secure:
             findings.append(
                 _finding(
                     f"{prefix}.secure",

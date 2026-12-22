@@ -28,6 +28,9 @@ from http_security_auditor.fetcher import (
         "::1",
         "fc00::1",
         "fe80::1",
+        "100.64.0.1",
+        "100.100.100.200",
+        "::ffff:100.100.100.200",
     ],
 )
 def test_blocked_private_and_special_ips(address: str) -> None:
@@ -37,6 +40,46 @@ def test_blocked_private_and_special_ips(address: str) -> None:
 def test_public_ip_is_not_blocked() -> None:
     assert is_blocked_ip("8.8.8.8") is False
     assert is_blocked_ip("1.1.1.1") is False
+    assert is_blocked_ip("93.184.216.34") is False
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "100.64.0.1",
+        "100.100.100.200",
+        "100.127.255.255",
+        "::ffff:100.64.0.1",
+        "::ffff:100.100.100.200",
+    ],
+)
+def test_shared_cgnat_address_space_is_blocked(address: str) -> None:
+    assert is_blocked_ip(address) is True
+
+
+def test_public_addresses_outside_shared_space_remain_allowed() -> None:
+    assert is_blocked_ip("93.184.216.34") is False
+    assert is_blocked_ip("100.63.255.255") is False
+    assert is_blocked_ip("100.128.0.0") is False
+    assert is_blocked_ip("::ffff:93.184.216.34") is False
+
+
+def test_multicast_remains_blocked_even_when_marked_global() -> None:
+    assert is_blocked_ip("224.0.0.1") is True
+    assert is_blocked_ip("ff02::1") is True
+
+
+def test_cgnat_hostname_blocked_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host != "cgnat.test":
+            raise socket.gaierror(f"unexpected host {host}")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.100.100.200", port or 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    with pytest.raises(FetchError, match="Blocked non-public"):
+        assert_host_allowed("cgnat.test", allow_private_ips=False)
+    with pytest.raises(FetchError, match="Blocked non-public"):
+        collect("http://cgnat.test/", allow_private_ips=False)
 
 
 @pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://example.com/", "gopher://example.com/"])
