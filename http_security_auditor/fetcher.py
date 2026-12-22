@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
-from http_security_auditor.models import HttpSnapshot, RedirectHop, TlsInfo
+from http_security_auditor.models import HttpSnapshot, IssuedCookie, RedirectHop, TlsInfo
 
 DEFAULT_TIMEOUT = 5.0
 DEFAULT_MAX_REDIRECTS = 5
@@ -33,8 +33,12 @@ def is_blocked_ip(address: str) -> bool:
         return True
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
+    # Shared/CGNAT space (100.64.0.0/10) is not private or reserved, but it is
+    # also not globally reachable. IPv4 multicast can still report is_global, so
+    # keep the explicit special-purpose exclusions as well.
     return bool(
-        ip.is_loopback
+        not ip.is_global
+        or ip.is_loopback
         or ip.is_private
         or ip.is_link_local
         or ip.is_multicast
@@ -253,9 +257,9 @@ def _open_https(
     except ssl.SSLError as exc:
         conn.close()
         raise FetchError(f"TLS handshake failed for {hostname!r}: {exc}") from exc
-    except OSError as exc:
+    except OSError:
         conn.close()
-        raise FetchError(f"Connection failed for {hostname!r}: {exc}") from exc
+        raise
 
     sock = conn.sock
     if not isinstance(sock, ssl.SSLSocket):
@@ -263,6 +267,37 @@ def _open_https(
         raise FetchError(f"TLS socket was not established for {hostname!r}.")
     tls = tls_info_from_socket(sock, verified=verified, verification_error=verify_error)
     return conn, tls
+
+
+def _fetch_pinned(
+    *,
+    scheme: str,
+    hostname: str,
+    pinned_ip: str,
+    port: int,
+    path: str,
+    headers: dict[str, str],
+    timeout: float,
+) -> tuple[int, dict[str, str], list[str], str | None, TlsInfo | None]:
+    tls: TlsInfo | None = None
+    conn: http.client.HTTPConnection | None = None
+    try:
+        if scheme == "https":
+            conn, tls = _open_https(hostname, pinned_ip, port, timeout)
+        else:
+            conn = _PinnedHTTPConnection(hostname, pinned_ip, port, timeout)
+            conn.connect()
+        conn.request("GET", path, headers=headers)
+        response = conn.getresponse()
+        # Read a tiny prefix only so the connection can close cleanly; never buffer the body.
+        response.read(0)
+        response_headers, set_cookies = _headers_from_response(response)
+        location = response_headers.get("location")
+        status = response.status
+        return status, response_headers, set_cookies, location, tls
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _fetch_once(
@@ -275,7 +310,6 @@ def _fetch_once(
     hostname = parsed.hostname
     assert hostname is not None
     addresses = assert_host_allowed(hostname, allow_private_ips=allow_private_ips)
-    pinned_ip = addresses[0]
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     path = _request_path(parsed)
     headers = {
@@ -285,31 +319,39 @@ def _fetch_once(
         "Connection": "close",
     }
 
-    tls: TlsInfo | None = None
-    conn: http.client.HTTPConnection
-    try:
-        if parsed.scheme == "https":
-            conn, tls = _open_https(hostname, pinned_ip, port, timeout)
-        else:
-            conn = _PinnedHTTPConnection(hostname, pinned_ip, port, timeout)
-            conn.connect()
-        conn.request("GET", path, headers=headers)
-        response = conn.getresponse()
-        # Read a tiny prefix only so the connection can close cleanly; never buffer the body.
-        response.read(0)
-        response_headers, set_cookies = _headers_from_response(response)
-        location = response_headers.get("location")
-        status = response.status
-        conn.close()
-        return status, response_headers, set_cookies, location, tls
-    except FetchError:
-        raise
-    except TimeoutError as exc:
-        raise FetchError(f"Timed out fetching {url!r} after {timeout}s.") from exc
-    except OSError as exc:
-        raise FetchError(f"Network error fetching {url!r}: {exc}") from exc
-    except http.client.HTTPException as exc:
-        raise FetchError(f"HTTP error fetching {url!r}: {exc}") from exc
+    failures: list[str] = []
+    last_error: BaseException | None = None
+    for pinned_ip in addresses:
+        try:
+            return _fetch_pinned(
+                scheme=parsed.scheme,
+                hostname=hostname,
+                pinned_ip=pinned_ip,
+                port=port,
+                path=path,
+                headers=headers,
+                timeout=timeout,
+            )
+        except FetchError:
+            raise
+        except TimeoutError as exc:
+            last_error = exc
+            failures.append(f"{pinned_ip}: timed out after {timeout}s")
+        except OSError as exc:
+            last_error = exc
+            failures.append(f"{pinned_ip}: {exc}")
+        except http.client.HTTPException as exc:
+            raise FetchError(f"HTTP error fetching {url!r}: {exc}") from exc
+
+    detail = "; ".join(failures) if failures else "no validated addresses"
+    if isinstance(last_error, TimeoutError):
+        raise FetchError(
+            f"Timed out fetching {url!r} after {timeout}s "
+            f"(tried {len(addresses)} validated address(es): {detail})."
+        ) from last_error
+    raise FetchError(
+        f"Network error fetching {url!r}: all validated addresses failed ({detail})."
+    ) from last_error
 
 
 def collect(
@@ -328,6 +370,7 @@ def collect(
     current = url
     requested = url
     chain: list[RedirectHop] = []
+    issued_cookies: list[IssuedCookie] = []
     last_tls: TlsInfo | None = None
     parse_target_url(current)
 
@@ -339,6 +382,8 @@ def collect(
         )
         if tls is not None:
             last_tls = tls
+        for raw in set_cookies:
+            issued_cookies.append(IssuedCookie(raw=raw, url=current))
         if status in REDIRECT_STATUSES and location:
             absolute = urljoin(current, location)
             chain.append(RedirectHop(url=current, status=status, location=absolute))
@@ -355,7 +400,8 @@ def collect(
             final_url=current,
             status=status,
             headers=headers,
-            set_cookies=set_cookies,
+            set_cookies=[cookie.raw for cookie in issued_cookies],
+            issued_cookies=issued_cookies,
             redirect_chain=chain,
             tls=last_tls if urlparse(current).scheme == "https" else None,
         )
