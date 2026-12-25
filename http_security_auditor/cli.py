@@ -75,6 +75,11 @@ def build_parser() -> argparse.ArgumentParser:
     demo.add_argument("--profile", choices=PROFILES, default="hardened")
     demo.add_argument("--format", choices=FORMATS, default="text")
     demo.add_argument("--output", help="Write the report to FILE instead of stdout")
+    demo.add_argument(
+        "--fail-under",
+        type=parse_fail_under,
+        help="Exit 1 when the score is below N or the grade is worse than G",
+    )
     return parser
 
 
@@ -101,7 +106,9 @@ def main(argv: list[str] | None = None) -> int:
             snapshot = load_profile(args.profile)
             report = audit_snapshot(snapshot)
             _write_report(report, args.format, args.output)
-            return 0
+            if meets_threshold(report, args.fail_under):
+                return 0
+            return 1
 
         if args.command == "audit":
             if args.timeout <= 0:

@@ -37,6 +37,18 @@ def test_demo_default_and_profiles(capsys) -> None:
     assert sarif["version"] == "2.1.0"
 
 
+def test_demo_fail_under_exit_codes(capsys) -> None:
+    assert main(["demo", "--profile", "hardened", "--fail-under", "A"]) == 0
+    assert "Grade: A" in capsys.readouterr().out
+
+    assert main(["demo", "--profile", "misconfigured", "--fail-under", "B"]) == 1
+    failed = capsys.readouterr().out
+    assert "Grade: F" in failed
+    assert "misconfigured.example" in failed
+
+    assert main(["demo", "--profile", "hardened", "--fail-under", "Z"]) == 2
+
+
 def test_demo_output_file(tmp_path: Path) -> None:
     target = tmp_path / "demo.md"
     assert main(["demo", "--profile", "hardened", "--format", "markdown", "--output", str(target)]) == 0
@@ -49,6 +61,7 @@ def test_invalid_arguments_exit_2() -> None:
     assert main([]) == 2
     assert main(["audit"]) == 2
     assert main(["demo", "--profile", "unknown"]) == 2
+    assert main(["demo", "--fail-under", "Z"]) == 2
     assert main(["audit", "https://example.com", "--fail-under", "Z"]) == 2
     assert main(["audit", "file:///etc/passwd"]) == 2
 
