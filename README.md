@@ -2,6 +2,14 @@
 
 Defensive, standard-library-only Python 3.11+ CLI and report generator for auditing HTTP security headers, cookie flags, HTTPS redirect chains, and TLS certificate posture. Results include a deterministic 0–100 score, an A–F grade, and CI-friendly exit codes. An offline `demo` mode renders fictional sample sites with zero network calls.
 
+## Demo
+
+![Animated demo of http-security-auditor running the offline hardened, legacy, and misconfigured profiles: A–F grades, header/cookie/redirect/TLS findings, HTML reports, SARIF output, and --fail-under CI exit gating](assets/demo.gif)
+
+Recorded from the real `http-security-auditor` CLI using the offline demo profiles (`hardened`, `legacy`, and `misconfigured`). The GIF shows deterministic A–F grading, header/cookie/redirect/TLS findings, generated HTML/Markdown/SARIF reports, and `--fail-under` CI exit gating. No live scans.
+
+For reduced-motion viewing, use the static poster: [assets/demo-poster.png](assets/demo-poster.png).
+
 ## Architecture
 
 ```
