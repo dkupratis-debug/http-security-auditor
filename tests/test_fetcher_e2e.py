@@ -58,3 +58,32 @@ def test_loopback_http_server_end_to_end() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_real_request_and_redirect_keep_exact_semicolon_paths() -> None:
+    received = []
+
+    class ExactPathHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            received.append((self.path, self.headers["Host"]))
+            self.send_response(302 if self.path == "/start;mode=strict?view=full" else 200)
+            if self.path == "/start;mode=strict?view=full":
+                self.send_header("Location", "/final;")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A003
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ExactPathHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        authority = f"{host}:{port}"
+        snapshot = collect(f"http://{authority}/start;mode=strict?view=full", allow_private_ips=True)
+        assert snapshot.final_url == f"http://{authority}/final;"
+        assert received == [("/start;mode=strict?view=full", authority), ("/final;", authority)]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
