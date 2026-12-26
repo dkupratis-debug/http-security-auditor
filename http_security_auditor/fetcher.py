@@ -10,7 +10,7 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import SplitResult, urljoin, urlparse, urlsplit
 
 from http_security_auditor.models import HttpSnapshot, IssuedCookie, RedirectHop, TlsInfo
 
@@ -48,8 +48,14 @@ def is_blocked_ip(address: str) -> bool:
     )
 
 
-def parse_target_url(url: str) -> Any:
-    parsed = urlparse(url)
+def parse_target_url(url: str) -> SplitResult:
+    try:
+        # urlparse separates semicolon parameters from the path. urlsplit keeps
+        # the complete request path, including an empty trailing semicolon.
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise FetchError("URL has an invalid hostname or port.") from exc
     if parsed.scheme.lower() not in ALLOWED_SCHEMES:
         raise FetchError(
             f"Unsupported URL scheme {parsed.scheme!r}. Only http and https are allowed."
@@ -58,6 +64,8 @@ def parse_target_url(url: str) -> Any:
         raise FetchError("URL must include a hostname.")
     if parsed.username or parsed.password:
         raise FetchError("URLs with embedded credentials are not allowed.")
+    if port is not None and not 1 <= port <= 65535:
+        raise FetchError("URL port must be between 1 and 65535.")
     return parsed
 
 
@@ -176,6 +184,17 @@ def _request_path(parsed: Any) -> str:
     if parsed.query:
         return f"{path}?{parsed.query}"
     return path
+
+
+def _redirect_target(base: str, location: str) -> str:
+    """Resolve redirects without urljoin's legacy semicolon-parameter splitting."""
+    def protect(value: str) -> str:
+        # Escape percent first so original encoded semicolons remain encoded.
+        return value.replace("%", "%25").replace(";", "%3B")
+
+    joined = urljoin(protect(base), protect(location))
+    # Restore only our reversible protection before normal target validation.
+    return joined.replace("%3B", ";").replace("%25", "%")
 
 
 def _headers_from_response(response: http.client.HTTPResponse) -> tuple[dict[str, str], list[str]]:
@@ -310,10 +329,11 @@ def _fetch_once(
     hostname = parsed.hostname
     assert hostname is not None
     addresses = assert_host_allowed(hostname, allow_private_ips=allow_private_ips)
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
     path = _request_path(parsed)
+    authority = f"[{hostname}]" if ":" in hostname else hostname
     headers = {
-        "Host": hostname if parsed.port is None else f"{hostname}:{port}",
+        "Host": authority if parsed.port is None else f"{authority}:{port}",
         "User-Agent": USER_AGENT,
         "Accept": "*/*",
         "Connection": "close",
@@ -385,7 +405,7 @@ def collect(
         for raw in set_cookies:
             issued_cookies.append(IssuedCookie(raw=raw, url=current))
         if status in REDIRECT_STATUSES and location:
-            absolute = urljoin(current, location)
+            absolute = _redirect_target(current, location)
             chain.append(RedirectHop(url=current, status=status, location=absolute))
             # Re-validate scheme and resolved addresses on every hop.
             parse_target_url(absolute)
